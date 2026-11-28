@@ -2,6 +2,8 @@
 // with less-router/core, less-router/mygo, and github.com/lobehub/lobe-mygo.
 //
 // Interactive window: go run ./example
+// With SQLite cache:  go run ./example -cache=sqlite -cache-path=/tmp/less-router.db
+// With bbolt cache:   go run ./example -cache=bbolt  -cache-path=/tmp/less-router.bolt
 // Headless checks:    go run ./example -headless
 package main
 
@@ -12,13 +14,18 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"less-router/cache/bbolt"
+	"less-router/cache/sqlite"
 	"less-router/core"
 	mygoadapter "less-router/mygo"
 )
@@ -107,6 +114,10 @@ type demoApp struct {
 	core    *core.Router
 	history *mygoadapter.History
 	adapter *mygoadapter.Adapter
+	cache   *core.MemoryCache
+
+	cacheMode  string
+	loaderRuns atomic.Int64
 
 	// Shell UI state (main-thread-only).
 	sidebarOpen   bool
@@ -120,8 +131,64 @@ type demoApp struct {
 	win          *mygo.Window
 }
 
+func openCacheBackend(mode, dbPath string) (*core.MemoryCache, string, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "memory"
+	}
+	if mode == "none" || mode == "off" {
+		return nil, "off", nil
+	}
+
+	var store core.PersistentCacheStore
+	switch mode {
+	case "memory":
+	case "sqlite":
+		if dbPath == "" {
+			dbPath = filepath.Join(os.TempDir(), "less-router-example.sqlite")
+		}
+		s, err := sqlite.Open(dbPath)
+		if err != nil {
+			return nil, "", err
+		}
+		store = s
+	case "bbolt", "bolt":
+		mode = "bbolt"
+		if dbPath == "" {
+			dbPath = filepath.Join(os.TempDir(), "less-router-example.bolt")
+		}
+		s, err := bbolt.Open(dbPath)
+		if err != nil {
+			return nil, "", err
+		}
+		store = s
+	default:
+		return nil, "", fmt.Errorf("unknown -cache backend %q (expected memory, sqlite, bbolt, or none)", mode)
+	}
+
+	return core.NewMemoryCache(core.CacheConfig{
+		MaxEntries: 128,
+		DefaultPolicy: core.CachePolicy{
+			StaleTime: 15 * time.Second,
+			MaxAge:    5 * time.Minute,
+		},
+		Store: store,
+	}), mode, nil
+}
+
 func newDemoApp(initial string) (*demoApp, error) {
+	return newDemoAppWithCache(initial, "memory", "")
+}
+
+func newDemoAppWithCache(initial, cacheMode, cachePath string) (*demoApp, error) {
+	memCache, normalizedMode, err := openCacheBackend(cacheMode, cachePath)
+	if err != nil {
+		return nil, err
+	}
+
 	app := &demoApp{
+		cache:        memCache,
+		cacheMode:    normalizedMode,
 		sidebarOpen:  true,
 		sidebarWidth: 252,
 		foldedGroups: make(map[string]bool),
@@ -147,14 +214,17 @@ func newDemoApp(initial string) (*demoApp, error) {
 	projects.Add(projectsIndex, project, projectsCatchAll)
 
 	// 2. Attach loaders. Ancestor loaders run before descendants and are
-	// retained when their params/search are unchanged.
+	// retained when their params/search are unchanged; cached responses avoid
+	// re-running loaders on back/forward navigation.
 	workspaceLoader := core.WithLoader(root, func(ctx context.Context, in core.LoadInput[struct{}]) (core.LoaderOutput[Workspace], error) {
+		app.loaderRuns.Add(1)
 		return core.LoaderOutput[Workspace]{
 			Data: Workspace{Name: "MyGo Studio", Owner: "destiny"},
 		}, nil
-	})
+	}, core.WithStaleTime(30*time.Second), core.WithMaxAge(10*time.Minute))
 
 	projectsLoader := core.WithLoader(projects, func(ctx context.Context, in core.LoadInput[ProjectsSearch]) (core.LoaderOutput[[]ProjectSummary], error) {
+		app.loaderRuns.Add(1)
 		q := strings.ToLower(in.Data.Query)
 		var out []ProjectSummary
 		for _, p := range catalog {
@@ -166,7 +236,8 @@ func newDemoApp(initial string) (*demoApp, error) {
 	})
 
 	projectLoader := core.WithLoader(project, func(ctx context.Context, in core.LoadInput[ProjectData]) (core.LoaderOutput[ProjectDetail], error) {
-		// Non-error loader redirect: archived project 99 -> project 1.
+		app.loaderRuns.Add(1)
+		// Non-error loader redirect: archived project 99 -> project 1 (never cached).
 		if in.Data.ID == 99 {
 			target, err := core.ParseLocation("/projects/1?tab=overview")
 			if err != nil {
@@ -177,7 +248,7 @@ func newDemoApp(initial string) (*demoApp, error) {
 			}, nil
 		}
 
-		// Retryable loader failure on project 3.
+		// Retryable loader failure on project 3 (errors are never cached).
 		if in.Data.ID == 3 {
 			app.mu.Lock()
 			shouldFail := app.failProject3
@@ -227,8 +298,15 @@ func newDemoApp(initial string) (*demoApp, error) {
 
 	uiRouter := ui.NewRouter(initial)
 	hist := mygoadapter.NewHistory(uiRouter)
-	cr, err := core.New(root, core.WithHistory(hist))
+	opts := []core.Option{core.WithHistory(hist)}
+	if memCache != nil {
+		opts = append(opts, core.WithCache(memCache))
+	}
+	cr, err := core.New(root, opts...)
 	if err != nil {
+		if memCache != nil {
+			_ = memCache.Close()
+		}
 		return nil, err
 	}
 	adapter := mygoadapter.New(cr, hist, views)
@@ -248,9 +326,22 @@ func newDemoApp(initial string) (*demoApp, error) {
 	})
 
 	if err := adapter.Start(); err != nil {
+		cr.Close()
+		if memCache != nil {
+			_ = memCache.Close()
+		}
 		return nil, err
 	}
 	return app, nil
+}
+
+func (a *demoApp) close() {
+	if a.core != nil {
+		a.core.Close()
+	}
+	if a.cache != nil {
+		_ = a.cache.Close()
+	}
 }
 
 func (a *demoApp) setNavErr(msg string) {
@@ -302,12 +393,13 @@ func mustLoc(raw string) core.Location {
 
 // ---- Headless walkthrough & interactive entry ----
 
-func runHeadless() int {
-	app, err := newDemoApp("/")
+func runHeadless(cacheMode, cachePath string) int {
+	app, err := newDemoAppWithCache("/", cacheMode, cachePath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init failed: %v\n", err)
 		return 1
 	}
+	defer app.close()
 	app.history.Router().Transition = ui.TransitionNone
 	tt := ui.NewTester(app.view, 1200, 780)
 	tt.Frame()
@@ -341,6 +433,16 @@ func runHeadless() int {
 	_ = tt.Click("Legacy Redirect")
 	tt.Frame()
 	record("redirect-legacy", app.core.Location().String() == "/projects" && tt.HasText("Projects (3, filter=all)"), "loc=%s", app.core.Location())
+
+	// Back/forward cache hit when enabled.
+	runsBeforeBack := app.loaderRuns.Load()
+	app.history.Back()
+	tt.Frame()
+	runsAfterBack := app.loaderRuns.Load()
+	cacheOK := app.cache == nil || runsAfterBack == runsBeforeBack
+	record("back-cache-hit", app.core.Location().String() == "/projects/2?tab=settings" && cacheOK, "runs=%d->%d", runsBeforeBack, runsAfterBack)
+	app.history.Forward()
+	tt.Frame()
 
 	// Loader failure on /projects/3 + Retry recovery.
 	_ = app.core.Nav("/projects/3")
@@ -377,11 +479,12 @@ func runHeadless() int {
 	return 0
 }
 
-func runInteractive() {
-	app, err := newDemoApp("/")
+func runInteractive(cacheMode, cachePath string) {
+	app, err := newDemoAppWithCache("/", cacheMode, cachePath)
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer app.close()
 	mygo.App.OnOpenURL(app.adapter.DeepLinkHandler())
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
@@ -404,9 +507,11 @@ func runInteractive() {
 
 func main() {
 	headlessFlag := flag.Bool("headless", false, "run headless verification checks instead of opening a native window")
+	cacheFlag := flag.String("cache", "memory", "loader cache backend: memory, sqlite, bbolt, or none")
+	cachePathFlag := flag.String("cache-path", "", "optional database path for sqlite or bbolt cache")
 	flag.Parse()
 	if *headlessFlag {
-		os.Exit(runHeadless())
+		os.Exit(runHeadless(*cacheFlag, *cachePathFlag))
 	}
-	runInteractive()
+	runInteractive(*cacheFlag, *cachePathFlag)
 }

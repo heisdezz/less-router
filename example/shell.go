@@ -86,6 +86,12 @@ func (app *demoApp) topBar(c *ui.Context, tk *theme.Tokens) {
 			}).Disabled(!app.history.Router().CanGoForward()).Clicked() {
 				app.history.Forward()
 			}
+			if action.ActionIcon(c, lucide.RefreshCw(), action.ActionIconProps{
+				Size:  theme.Small,
+				Title: "Revalidate",
+			}).Clicked() {
+				_ = app.core.Revalidate()
+			}
 		})
 
 		// Center pill: canonical URL + copy action.
@@ -98,8 +104,13 @@ func (app *demoApp) topBar(c *ui.Context, tk *theme.Tokens) {
 			})
 		})
 
-		// Right cluster: router state badge + light/dark mode switch.
+		// Right cluster: cache badge, router state badge, and light/dark mode switch.
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if app.cache != nil {
+				display.Tag(c, fmt.Sprintf("cache: %s (%d)", app.cacheMode, app.cache.Len()), display.TagProps{
+					Size: theme.Small,
+				})
+			}
 			display.Tag(c, state.String(), display.TagProps{
 				Color: stateTagColor(state),
 				Size:  theme.Small,

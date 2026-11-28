@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -15,6 +16,7 @@ func newTestDemo(t *testing.T) (*demoApp, *ui.Tester) {
 	if err != nil {
 		t.Fatalf("newDemoApp: %v", err)
 	}
+	t.Cleanup(app.close)
 	app.history.Router().Transition = ui.TransitionNone
 	tt := ui.NewTester(app.view, 1200, 780)
 	tt.Frame()
@@ -139,10 +141,23 @@ func TestExampleAppFlows(t *testing.T) {
 	if app.core.State() != core.StateNotFound || !tt.HasText("404 — Page not found") {
 		t.Fatalf("not-found state=%v texts=%q", app.core.State(), tt.Texts())
 	}
+	runsBeforeBack := app.loaderRuns.Load()
 	tt.Key(0, ui.KeyBack)
 	tt.Frame()
 	if got := app.core.Location().String(); got != "/projects/3" || !tt.HasText("Project #3: Billing Migration") {
 		t.Fatalf("back from 404 failed: loc=%q texts=%q", got, tt.Texts())
+	}
+	if got := app.loaderRuns.Load(); got != runsBeforeBack {
+		t.Fatalf("back navigation re-ran loaders (%d -> %d); expected cache hit", runsBeforeBack, got)
+	}
+
+	// Revalidate button forces a fresh loader run.
+	if err := tt.Click("Revalidate"); err != nil {
+		t.Fatalf("click revalidate: %v", err)
+	}
+	tt.Frame()
+	if app.loaderRuns.Load() <= runsBeforeBack {
+		t.Fatalf("expected Revalidate to re-run active loaders")
 	}
 
 	// 10. Pre-flight validation errors (bad param & bad query) keep committed route and show Alert.
@@ -178,6 +193,38 @@ func TestExampleAppFlows(t *testing.T) {
 	tt.Frame()
 	if got := app.core.Location().String(); got != "/projects/2?tab=tasks" || !tt.HasText("Project #2: MyGo Native Adapter") {
 		t.Fatalf("deep link failed: loc=%q texts=%q", got, tt.Texts())
+	}
+}
+
+func TestExampleOptionalPersistentBackends(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		mode string
+		file string
+	}{
+		{mode: "sqlite", file: filepath.Join(dir, "cache.sqlite")},
+		{mode: "bbolt", file: filepath.Join(dir, "cache.bolt")},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			app1, err := newDemoAppWithCache("/", tc.mode, tc.file)
+			if err != nil {
+				t.Fatalf("open %s: %v", tc.mode, err)
+			}
+			_ = app1.core.Nav("/projects/2?tab=tasks")
+			if app1.loaderRuns.Load() == 0 {
+				t.Fatalf("expected initial loader runs > 0")
+			}
+			app1.close()
+
+			app2, err := newDemoAppWithCache("/projects/2?tab=tasks", tc.mode, tc.file)
+			if err != nil {
+				t.Fatalf("reopen %s: %v", tc.mode, err)
+			}
+			defer app2.close()
+			if got := app2.loaderRuns.Load(); got != 0 {
+				t.Fatalf("%s cold restart ran %d loaders, want 0 (served from %s L2 store)", tc.mode, got, tc.mode)
+			}
+		})
 	}
 }
 
