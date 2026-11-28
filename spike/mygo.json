@@ -1,0 +1,8 @@
+{
+  "name": "less-router spike",
+  "slug": "less-router-spike",
+  "identifier": "com.example.lessrouter.spike",
+  "version": "0.1.0",
+  "out": "build",
+  "urlSchemes": ["lessrouter"]
+}

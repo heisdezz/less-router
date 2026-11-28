@@ -23,7 +23,7 @@ These four tasks have disjoint scopes and output files and can start concurrentl
 
 Each researcher owns only their listed output. Research outputs are proposals until the coordinator synthesizes decisions; do not change implementation contracts or start coding from assumptions.
 
-## Implementation phase (ready)
+## Implementation phase (complete for this batch)
 
 D1–D4 were reviewed and the coordinator published [`../architecture.md`](../architecture.md). The gate decisions are settled: native Go UI only, and `ui.Router` owns physical history. The three briefs below are `Ready`, split by stable boundary with disjoint file ownership:
 
@@ -33,4 +33,6 @@ D1–D4 were reviewed and the coordinator published [`../architecture.md`](../ar
 | I2 | Route tree, router and transition/loader engine | [I2](I2-transition-engine.md) |
 | I3 | MyGo adapter and integration spike | [I3](I3-mygo-adapter.md) |
 
-Claim one ID in `progress.md` (coordinator-maintained) before starting. I2 and I3 code against the exported contracts written in I1's and I2's briefs; do not edit another task's files to resolve a mismatch — report it instead. G-13 (pathless-layout state retention) is the only open question and is assigned to I3's spike.
+Claim one ID in `progress.md` (coordinator-maintained) before starting. I2 and I3 code against the exported contracts written in I1's and I2's briefs; do not edit another task's files to resolve a mismatch — report it instead.
+
+All three were executed and accepted: `go test ./...`, `go test -race ./...`, and `go vet ./...` pass, and `go run ./spike` passes 20/20 native-UI checks. G-13 is resolved positively (root and pathless `/{rest...}` layouts retain state). The `Match` name collision was resolved as `MatchState` in the architecture and I2 brief.

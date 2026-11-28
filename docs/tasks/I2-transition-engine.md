@@ -28,18 +28,20 @@ func Path[D any](id, segment string, decode Decode[D], children ...Node) *Route[
 func Index[D any](id string, decode Decode[D]) *Route[D]
 func Layout[D any](id string, decode Decode[D], children ...Node) *Route[D]
 func CatchAll[D any](id string, decode Decode[D]) *Route[D]
-func (r *Route[D]) Add(children ...Node) *Route[D] // panics after New
-func (r *Route[D]) Data(m *Match) (D, bool)
+func (r *Route[D]) Add(children ...Node) *Route[D]     // panics after New
+func (r *Route[D]) Data(m *MatchState) (D, bool)
 
 func WithLoader[D, R any](r *Route[D], fn func(context.Context, LoadInput[D]) (LoaderOutput[R], error)) *LoaderRef[R]
-func (l *LoaderRef[R]) Get(m *Match) (R, bool)
+func (l *LoaderRef[R]) Get(m *MatchState) (R, bool)
 func WithView[D, V any](r *Route[D], fn func(*RouteContext, D) V) *Route[D]
 
 type Redirect struct{ To Location; Replace bool } // plain value, NOT an error
 type LoaderOutput[R any] struct{ Data R; Redirect *Redirect }
-type LoadInput[D any] struct{ Location Location; Data D; Match *Match }
+type LoadInput[D any] struct{ Location Location; Data D; Match *MatchState }
 func New(root Node, opts ...Option) (*Router, error)
 ```
+
+Naming note (resolved during implementation): the match snapshot is `MatchState`, because `core.Match` is already I1's matcher function. Go cannot have a type and function with the same name in one package. I1's raw matcher output is `core.MatchResult`/`core.MatchNode`; `MatchState` adds per-route status, error, and derived pending.
 
 `Redirect` must not implement `error`. `error` from a loader is always a real failure. `BeforeLoad`/`OnPending` are deferred — do not implement them.
 
