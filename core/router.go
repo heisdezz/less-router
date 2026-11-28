@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // History is the minimal history sink the router needs. The history package
@@ -29,6 +30,12 @@ const (
 	writePush writeMode = iota
 	writeReplace
 )
+
+type navFlags struct {
+	bypassCache bool
+	noRetain    bool
+	forceReload bool
+}
 
 // Target is a sealed navigation destination.
 type Target interface{ target() }
@@ -57,6 +64,7 @@ type config struct {
 	history  History
 	rootCtx  context.Context
 	notFound func(*RouteContext) any
+	cache    *MemoryCache
 }
 
 // Option configures a Router.
@@ -73,6 +81,12 @@ func WithNotFound(fn func(*RouteContext) any) Option {
 	return func(c *config) { c.notFound = fn }
 }
 
+// WithCache attaches an in-memory (and optionally persistent-backed) loader
+// cache to the router.
+func WithCache(cache *MemoryCache) Option {
+	return func(c *config) { c.cache = cache }
+}
+
 // Router owns matching, validation, transition state and loader orchestration.
 // All state mutations are serialized; subscribers are invoked one at a time
 // with immutable snapshots by a dedicated dispatcher goroutine.
@@ -86,6 +100,7 @@ type Router struct {
 
 	hist    History
 	rootCtx context.Context
+	cache   *MemoryCache
 
 	loc       Location
 	match     *MatchState // current snapshot (may be partial or failed)
@@ -98,7 +113,7 @@ type Router struct {
 	nextSub     uint64
 	notify      chan []Transition
 	waiters     []chan struct{}
-	closed      bool
+	closed      atomic.Bool
 }
 
 // New validates and freezes a tree, then builds a router.
@@ -118,6 +133,7 @@ func New(root Node, opts ...Option) (*Router, error) {
 		byID:        make(map[string]*routeBase),
 		cfg:         cfg,
 		rootCtx:     cfg.rootCtx,
+		cache:       cfg.cache,
 		subscribers: make(map[uint64]func(Transition)),
 		notify:      make(chan []Transition, 1024),
 		state:       StateIdle,
@@ -142,6 +158,119 @@ func New(root Node, opts ...Option) (*Router, error) {
 	}
 	go r.dispatch()
 	return r, nil
+}
+
+// Cache returns the router's configured MemoryCache, if any.
+func (r *Router) Cache() *MemoryCache {
+	if r == nil {
+		return nil
+	}
+	return r.cache
+}
+
+// Invalidate clears cached loader entries for each given route and all of its
+// descendant routes (because descendants may derive data from ancestor loaders).
+func (r *Router) Invalidate(nodes ...Node) {
+	if r == nil || r.cache == nil {
+		return
+	}
+	seen := make(map[*routeBase]struct{})
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		collectRouteSubtree(n.node(), seen)
+	}
+	for b := range seen {
+		r.cache.InvalidateRoute(b.id)
+	}
+}
+
+func collectRouteSubtree(b *routeBase, seen map[*routeBase]struct{}) {
+	if b == nil {
+		return
+	}
+	if _, ok := seen[b]; ok {
+		return
+	}
+	seen[b] = struct{}{}
+	for _, ch := range b.children {
+		collectRouteSubtree(ch, seen)
+	}
+}
+
+// InvalidateAll clears all cached loader entries from memory and any
+// PersistentCacheStore.
+func (r *Router) InvalidateAll() {
+	if r == nil || r.cache == nil {
+		return
+	}
+	r.cache.Clear()
+}
+
+// Revalidate re-runs all loaders for the current location, bypassing the
+// loader cache and updating cached entries on success. No history entry is written.
+func (r *Router) Revalidate() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if r.closed.Load() {
+		r.mu.Unlock()
+		return &ConfigError{Op: "revalidation", Err: errors.New("router is closed")}
+	}
+	state := r.state
+	loc := r.loc
+	r.mu.Unlock()
+
+	if state == StateIdle || state == StateNotFound {
+		return nil
+	}
+	return r.runNavWithFlags(context.Background(), loc, writePush, true, navFlags{
+		bypassCache: true,
+		noRetain:    true,
+		forceReload: true,
+	})
+}
+
+// InvalidateAndRevalidate invalidates nodes (and their descendants) and
+// revalidates the current route if any invalidated route is currently active
+// (or when no nodes are specified, invalidates all and revalidates).
+func (r *Router) InvalidateAndRevalidate(nodes ...Node) error {
+	if r == nil {
+		return nil
+	}
+	if len(nodes) == 0 {
+		r.InvalidateAll()
+		return r.Revalidate()
+	}
+	seen := make(map[*routeBase]struct{})
+	for _, n := range nodes {
+		if n != nil {
+			collectRouteSubtree(n.node(), seen)
+		}
+	}
+	if r.cache != nil {
+		for b := range seen {
+			r.cache.InvalidateRoute(b.id)
+		}
+	}
+	r.mu.Lock()
+	m := r.committed
+	if m == nil {
+		m = r.match
+	}
+	r.mu.Unlock()
+
+	if m == nil {
+		return nil
+	}
+	for b := range seen {
+		if m.entry(b) != nil {
+			return r.Revalidate()
+		}
+	}
+	return nil
 }
 
 func (r *Router) compile(b *routeBase, parent *routeBase, parentFull string, seen map[*routeBase]bool) RoutePattern {
@@ -274,7 +403,7 @@ func (r *Router) Wait(ctx context.Context) error {
 // Close shuts down the router and cancels an active transition.
 func (r *Router) Close() {
 	r.mu.Lock()
-	r.closed = true
+	r.closed.Store(true)
 	t := r.active
 	r.mu.Unlock()
 	if t != nil {
@@ -416,13 +545,17 @@ func validateTarget(loc Location) error {
 }
 
 func (r *Router) runNav(ctx context.Context, loc Location, mode writeMode, adopted bool) error {
+	return r.runNavWithFlags(ctx, loc, mode, adopted, navFlags{})
+}
+
+func (r *Router) runNavWithFlags(ctx context.Context, loc Location, mode writeMode, adopted bool, flags navFlags) error {
 	r.mu.Lock()
-	if r.closed {
+	if r.closed.Load() {
 		r.mu.Unlock()
 		return &ConfigError{Op: "navigation", Err: errors.New("router is closed")}
 	}
 	canonical := loc.String()
-	if r.state == StateCommitted && canonical == r.loc.String() {
+	if !flags.forceReload && r.state == StateCommitted && canonical == r.loc.String() {
 		// Same-location navigation is a no-op.
 		r.mu.Unlock()
 		return nil
@@ -461,7 +594,7 @@ func (r *Router) runNav(ctx context.Context, loc Location, mode writeMode, adopt
 		}()
 	}
 
-	err := r.lifecycle(t, loc, mode, adopted)
+	err := r.lifecycle(t, loc, mode, adopted, flags)
 	r.finish(t)
 	return err
 }
@@ -511,7 +644,7 @@ func (r *Router) write(t *transition, loc Location, mode writeMode, adopted bool
 	return nil
 }
 
-func (r *Router) lifecycle(t *transition, loc Location, mode writeMode, adopted bool) error {
+func (r *Router) lifecycle(t *transition, loc Location, mode writeMode, adopted bool, flags navFlags) error {
 	for {
 		if t.superseded.Load() {
 			return nil
@@ -543,7 +676,7 @@ func (r *Router) lifecycle(t *transition, loc Location, mode writeMode, adopted 
 			return nil
 		}
 
-		next, err := r.buildMatch(loc, mr)
+		next, err := r.buildMatch(loc, mr, flags.noRetain)
 		if err != nil {
 			return r.fail(t, err, nil)
 		}
@@ -562,10 +695,12 @@ func (r *Router) lifecycle(t *transition, loc Location, mode writeMode, adopted 
 			return nil
 		}
 
-		out := r.runLoaders(t, next)
+		out := r.runLoadersWithOptions(t, next, flags.bypassCache)
 		switch out.kind {
 		case loadDone:
-			r.setState(t, StateCommitted, loc, next, nil)
+			if r.setState(t, StateCommitted, loc, next, nil) {
+				r.scheduleSWR(next, out.swr)
+			}
 			return nil
 		case loadFailed:
 			return r.fail(t, loadFailureError(next), next)
@@ -629,7 +764,7 @@ func (r *Router) fail(t *transition, err error, m *MatchState) error {
 }
 
 func (r *Router) send(tr Transition) {
-	if r.closed {
+	if r.closed.Load() {
 		return
 	}
 	batch := []Transition{tr}

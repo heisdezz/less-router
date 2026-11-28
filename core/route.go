@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // RouteKind identifies how a route contributes to the URL.
@@ -234,8 +235,15 @@ type loaderInputAny struct {
 }
 
 type loaderSpec struct {
-	route *routeBase
-	run   func(context.Context, loaderInputAny) (LoaderOutput[any], error)
+	route          *routeBase
+	run            func(context.Context, loaderInputAny) (LoaderOutput[any], error)
+	policyDisabled bool
+	hasStaleTime   bool
+	staleTime      time.Duration
+	hasMaxAge      bool
+	maxAge         time.Duration
+	encode         func(any) ([]byte, error)
+	decode         func([]byte) (any, error)
 }
 
 // LoaderRef is the typed handle for a loader's result.
@@ -243,8 +251,12 @@ type LoaderRef[R any] struct{ route *routeBase }
 
 // WithLoader attaches a loader to r and returns a typed reference to its
 // result. It is a free function because methods cannot introduce R.
-func WithLoader[D, R any](r *Route[D], fn func(context.Context, LoadInput[D]) (LoaderOutput[R], error)) *LoaderRef[R] {
-	spec := &loaderSpec{route: r.routeBase}
+func WithLoader[D, R any](r *Route[D], fn func(context.Context, LoadInput[D]) (LoaderOutput[R], error), opts ...LoaderOption) *LoaderRef[R] {
+	spec := &loaderSpec{
+		route:  r.routeBase,
+		encode: defaultJSONEncode[R](r.id),
+		decode: defaultJSONDecode[R](),
+	}
 	spec.run = func(ctx context.Context, in loaderInputAny) (LoaderOutput[any], error) {
 		d, ok := in.Data.(D)
 		if !ok {
@@ -255,6 +267,11 @@ func WithLoader[D, R any](r *Route[D], fn func(context.Context, LoadInput[D]) (L
 			return LoaderOutput[any]{}, err
 		}
 		return LoaderOutput[any]{Data: out.Data, Redirect: out.Redirect}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(spec)
+		}
 	}
 	r.loader = spec
 	return &LoaderRef[R]{route: r.routeBase}
