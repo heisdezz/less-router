@@ -16,7 +16,7 @@ func newTestDemo(t *testing.T) (*demoApp, *ui.Tester) {
 		t.Fatalf("newDemoApp: %v", err)
 	}
 	app.history.Router().Transition = ui.TransitionNone
-	tt := ui.NewTester(app.adapter.View, 960, 680)
+	tt := ui.NewTester(app.view, 1200, 780)
 	tt.Frame()
 	return app, tt
 }
@@ -24,8 +24,11 @@ func newTestDemo(t *testing.T) (*demoApp, *ui.Tester) {
 func TestExampleAppFlows(t *testing.T) {
 	app, tt := newTestDemo(t)
 
-	// 1. Initial home renders root workspace loader + index.
-	if !tt.HasText("Welcome to MyGo Studio") || !tt.HasText("MyGo Studio (destiny)") {
+	// 1. Initial home renders Lobe shell (sidebar + topbar + breadcrumb) and root workspace loader.
+	if !tt.HasText("Welcome to MyGo Studio") ||
+		!tt.HasText("MyGo Studio") ||
+		!tt.HasText("Router Demos") ||
+		!tt.HasText("Owner: destiny") {
 		t.Fatalf("unexpected initial texts: %q", tt.Texts())
 	}
 
@@ -62,7 +65,7 @@ func TestExampleAppFlows(t *testing.T) {
 		t.Fatalf("layout state lost across tab change: %q", tt.Texts())
 	}
 
-	// 4. Filter projects via query search (?q=router) and verify ProjectsSearch.
+	// 4. Filter projects via sidebar navigation + query search (?q=router) and verify ProjectsSearch.
 	if err := tt.Click("Projects"); err != nil {
 		t.Fatalf("click projects: %v", err)
 	}
@@ -74,7 +77,7 @@ func TestExampleAppFlows(t *testing.T) {
 	if got := app.core.Location().String(); got != "/projects?q=router" {
 		t.Fatalf("filtered location = %q", got)
 	}
-	if !tt.HasText("Projects (1, filter=router)") || !tt.HasText("#1 less-router Core [router]") {
+	if !tt.HasText("Projects (1, filter=router)") || !tt.HasText("#1 less-router Core") {
 		t.Fatalf("filtered projects missing: %q", tt.Texts())
 	}
 
@@ -128,19 +131,7 @@ func TestExampleAppFlows(t *testing.T) {
 		t.Fatalf("retry did not recover view cleanly: %q", tt.Texts())
 	}
 
-	// 9. Pre-flight validation errors (bad param & bad query) keep committed route.
-	app.navURL("/projects/abc")
-	tt.Frame()
-	if got := app.core.Location().String(); got != "/projects/3" || !tt.HasText("Pre-flight blocked:") {
-		t.Fatalf("invalid param altered location=%q texts=%q", got, tt.Texts())
-	}
-	app.navURL("/projects/3?tab=bogus")
-	tt.Frame()
-	if got := app.core.Location().String(); got != "/projects/3" || !tt.HasText("unsupported tab") {
-		t.Fatalf("invalid tab altered location=%q texts=%q", got, tt.Texts())
-	}
-
-	// 10. Top-level NotFound (/nowhere) and Back key returning to /projects/3.
+	// 9. Top-level NotFound (/nowhere) via sidebar and Back key returning to /projects/3.
 	if err := tt.Click("Missing Page"); err != nil {
 		t.Fatalf("click missing page: %v", err)
 	}
@@ -152,6 +143,25 @@ func TestExampleAppFlows(t *testing.T) {
 	tt.Frame()
 	if got := app.core.Location().String(); got != "/projects/3" || !tt.HasText("Project #3: Billing Migration") {
 		t.Fatalf("back from 404 failed: loc=%q texts=%q", got, tt.Texts())
+	}
+
+	// 10. Pre-flight validation errors (bad param & bad query) keep committed route and show Alert.
+	app.navURL("/projects/abc")
+	tt.Frame()
+	if got := app.core.Location().String(); got != "/projects/3" || !tt.HasText("Pre-flight blocked navigation") {
+		t.Fatalf("invalid param altered location=%q texts=%q", got, tt.Texts())
+	}
+	app.navURL("/projects/3?tab=bogus")
+	tt.Frame()
+	if got := app.core.Location().String(); got != "/projects/3" || !tt.HasText("unsupported tab") {
+		t.Fatalf("invalid tab altered location=%q texts=%q", got, tt.Texts())
+	}
+	if err := tt.Click("Dismiss error"); err != nil {
+		t.Fatalf("click dismiss error: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("Pre-flight blocked navigation") {
+		t.Fatalf("alert did not dismiss: %q", tt.Texts())
 	}
 
 	// 11. Deep link adoption.
@@ -168,5 +178,64 @@ func TestExampleAppFlows(t *testing.T) {
 	tt.Frame()
 	if got := app.core.Location().String(); got != "/projects/2?tab=tasks" || !tt.HasText("Project #2: MyGo Native Adapter") {
 		t.Fatalf("deep link failed: loc=%q texts=%q", got, tt.Texts())
+	}
+}
+
+func TestLobeShellSidebarAndThemeControls(t *testing.T) {
+	app, tt := newTestDemo(t)
+
+	// Collapse and expand the sidebar via top bar ActionIcon.
+	if !app.sidebarOpen || !tt.HasText("Workspace Projects") {
+		t.Fatalf("expected sidebar open initially")
+	}
+	if err := tt.Click("Collapse sidebar"); err != nil {
+		t.Fatalf("click collapse sidebar: %v", err)
+	}
+	tt.Frame()
+	if app.sidebarOpen {
+		t.Fatalf("expected sidebarOpen=false after collapsing")
+	}
+	if err := tt.Click("Expand sidebar"); err != nil {
+		t.Fatalf("click expand sidebar: %v", err)
+	}
+	tt.Frame()
+	if !app.sidebarOpen {
+		t.Fatalf("expected sidebarOpen=true after expanding")
+	}
+
+	// Fold and unfold the Workspace Projects sidebar group.
+	if err := tt.Click("Workspace Projects"); err != nil {
+		t.Fatalf("click Workspace Projects group: %v", err)
+	}
+	tt.Frame()
+	if !app.foldedGroups["projects"] {
+		t.Fatalf("expected projects group to fold")
+	}
+	if err := tt.Click("Workspace Projects"); err != nil {
+		t.Fatalf("click Workspace Projects group to unfold: %v", err)
+	}
+	tt.Frame()
+	if app.foldedGroups["projects"] {
+		t.Fatalf("expected projects group to unfold")
+	}
+
+	// Toggle light/dark theme via top bar ActionIcon.
+	if app.themeOverride != nil {
+		t.Fatalf("expected nil themeOverride initially")
+	}
+	if err := tt.Click("Toggle theme"); err != nil {
+		t.Fatalf("click toggle theme: %v", err)
+	}
+	tt.Frame()
+	if app.themeOverride == nil {
+		t.Fatalf("expected themeOverride to be set after toggle")
+	}
+	first := *app.themeOverride
+	if err := tt.Click("Toggle theme"); err != nil {
+		t.Fatalf("click toggle theme second time: %v", err)
+	}
+	tt.Frame()
+	if app.themeOverride == nil || *app.themeOverride == first {
+		t.Fatalf("expected themeOverride to flip on second toggle")
 	}
 }

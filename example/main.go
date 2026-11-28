@@ -1,5 +1,5 @@
 // Command example demonstrates a multi-screen native MyGo desktop app built
-// with less-router/core and less-router/mygo.
+// with less-router/core, less-router/mygo, and github.com/lobehub/lobe-mygo.
 //
 // Interactive window: go run ./example
 // Headless checks:    go run ./example -headless
@@ -108,6 +108,12 @@ type demoApp struct {
 	history *mygoadapter.History
 	adapter *mygoadapter.Adapter
 
+	// Shell UI state (main-thread-only).
+	sidebarOpen   bool
+	sidebarWidth  float32
+	foldedGroups  map[string]bool
+	themeOverride *bool
+
 	mu           sync.Mutex
 	failProject3 bool
 	lastNavErr   string
@@ -115,7 +121,12 @@ type demoApp struct {
 }
 
 func newDemoApp(initial string) (*demoApp, error) {
-	app := &demoApp{failProject3: true}
+	app := &demoApp{
+		sidebarOpen:  true,
+		sidebarWidth: 252,
+		foldedGroups: make(map[string]bool),
+		failProject3: true,
+	}
 	views := mygoadapter.NewViewRegistry()
 
 	// 1. Declare typed route handles explicitly so loaders and views can read
@@ -129,9 +140,8 @@ func newDemoApp(initial string) (*demoApp, error) {
 	projectsCatchAll := core.CatchAll("projects-catchall", parseCatchAll)
 	legacy := core.Path("legacy", "legacy", core.NoData)
 
-	// Note: top-level unmatched routes (like /nowhere) fall through to
-	// Adapter.NotFound (core.StateNotFound), while unmatched paths inside
-	// /projects/... (like /projects/1/extra) hit projectsCatchAll.
+	// Top-level unmatched routes (like /nowhere) fall through to Adapter.NotFound
+	// (core.StateNotFound), while unmatched paths inside /projects/... hit projectsCatchAll.
 	root.Add(home, workspaceLayout, legacy)
 	workspaceLayout.Add(projects)
 	projects.Add(projectsIndex, project, projectsCatchAll)
@@ -208,210 +218,12 @@ func newDemoApp(initial string) (*demoApp, error) {
 		}, nil
 	})
 
-	// 3. Attach native MyGo views through core.WithView + mygo.Register.
-	core.WithView(root, func(rc *core.RouteContext, _ struct{}) mygoadapter.View {
-		return func(c *ui.Context, r *ui.Route, ctx mygoadapter.ViewContext) {
-			ws, _ := workspaceLoader.Get(rc.Match)
-			ui.Column(c).Padding(16).Gap(10).Children(func() {
-				ui.Row(c).Gap(8).Children(func() {
-					ui.BackButton(c, app.history.Router())
-					ui.ForwardButton(c, app.history.Router())
-					ui.Text(c, fmt.Sprintf("%s (%s)", ws.Name, ws.Owner)).FontSize(18).Bold()
-					ui.Spacer(c)
-					ui.Badge(c, ctx.Location.String())
-				})
-
-				ui.Row(c).Gap(8).Children(func() {
-					mygoadapter.Link(c, "Home", mustLoc("/"))
-					mygoadapter.Link(c, "Projects", mustLoc("/projects"))
-					mygoadapter.Link(c, "Legacy Redirect", mustLoc("/legacy"))
-					mygoadapter.Link(c, "Missing Page", mustLoc("/nowhere"))
-
-					// Stateful widget inside the root layout: its count persists
-					// across child navigations because root is mapped with /{rest...}.
-					shellBox := ui.Row(c).Gap(4)
-					shellBox.Children(func() {
-						n := ui.Local(shellBox, "shellCounter", func() int { return 0 })
-						if ui.Button(c, fmt.Sprintf("Shell notes: %d", *n)).Clicked() {
-							*n++
-						}
-					})
-				})
-
-				app.mu.Lock()
-				navErr := app.lastNavErr
-				app.mu.Unlock()
-				if navErr != "" {
-					ui.Row(c).Gap(8).Children(func() {
-						ui.Text(c, "Pre-flight blocked: "+navErr)
-						if ui.Button(c, "Dismiss error").Clicked() {
-							app.setNavErr("")
-						}
-					})
-				}
-				ui.Divider(c)
-			})
-		}
-	})
-
-	core.WithView(home, func(rc *core.RouteContext, _ struct{}) mygoadapter.View {
-		return func(c *ui.Context, r *ui.Route, ctx mygoadapter.ViewContext) {
-			ws, _ := workspaceLoader.Get(rc.Match)
-			ui.Column(c).Padding(16).Gap(10).Children(func() {
-				ui.Text(c, "Welcome to "+ws.Name).FontSize(22).Bold()
-				ui.Text(c, "Explore nested layouts, typed params & search validation, loaders, redirects, error recovery, and deep links.")
-
-				ui.Row(c).Gap(8).Children(func() {
-					_, _ = mygoadapter.NamedLink(c, "Browse Router Projects", "/projects", core.Search{
-						Pairs: []core.Pair{{Key: "q", Value: "router"}},
-					})
-					_, _ = mygoadapter.NamedLink(c, "Open Project #2 Tasks", "/projects/2", core.Search{
-						Pairs: []core.Pair{{Key: "tab", Value: "tasks"}},
-					})
-					if ui.PrimaryButton(c, "Navigate Named (#1)").Clicked() {
-						app.navNamed("project", map[string]string{"projectID": "1"}, core.Search{
-							Pairs: []core.Pair{{Key: "tab", Value: "overview"}},
-						})
-					}
-				})
-
-				ui.Row(c).Gap(8).Children(func() {
-					mygoadapter.Link(c, "Archived Project #99 (Redirect)", mustLoc("/projects/99"))
-					mygoadapter.Link(c, "Failing Project #3 (Error + Retry)", mustLoc("/projects/3"))
-					if ui.Button(c, "Trigger Invalid Param (/projects/abc)").Clicked() {
-						app.navURL("/projects/abc")
-					}
-					if ui.Button(c, "Simulate Deep Link").Clicked() {
-						if loc, err := mygoadapter.ParseDeepLink("lessrouter://projects/2?tab=tasks"); err == nil {
-							_ = app.history.Push(loc)
-							_ = app.core.Adopt(loc)
-						}
-					}
-				})
-			})
-		}
-	})
-
-	core.WithView(workspaceLayout, func(rc *core.RouteContext, _ struct{}) mygoadapter.View {
-		return func(c *ui.Context, r *ui.Route, ctx mygoadapter.ViewContext) {
-			ui.Column(c).Padding(16, 16, 4, 16).Gap(6).Children(func() {
-				ui.Row(c).Gap(8).Children(func() {
-					ui.Text(c, "Workspace Layout (pathless)").Bold()
-					box := ui.Row(c).Gap(4)
-					box.Children(func() {
-						pinned := ui.Local(box, "pinnedCount", func() int { return 0 })
-						if ui.Button(c, fmt.Sprintf("Pinned items: %d", *pinned)).Clicked() {
-							*pinned++
-						}
-					})
-				})
-			})
-		}
-	})
-
-	core.WithView(projects, func(rc *core.RouteContext, search ProjectsSearch) mygoadapter.View {
-		return func(c *ui.Context, r *ui.Route, ctx mygoadapter.ViewContext) {
-			items, _ := projectsLoader.Get(rc.Match)
-			filterLabel := search.Query
-			if filterLabel == "" {
-				filterLabel = "all"
-			}
-			ui.Column(c).Padding(16, 16, 8, 16).Gap(8).Children(func() {
-				ui.Row(c).Gap(8).Children(func() {
-					ui.Text(c, fmt.Sprintf("Projects (%d, filter=%s)", len(items), filterLabel)).FontSize(16).Bold()
-					mygoadapter.Link(c, "All", mustLoc("/projects"))
-					_, _ = mygoadapter.NamedLink(c, "Tag: router", "/projects", core.Search{
-						Pairs: []core.Pair{{Key: "q", Value: "router"}},
-					})
-					_, _ = mygoadapter.NamedLink(c, "Tag: ui", "/projects", core.Search{
-						Pairs: []core.Pair{{Key: "q", Value: "ui"}},
-					})
-					mygoadapter.Link(c, "Nested CatchAll", mustLoc("/projects/1/extra/segments"))
-				})
-				ui.Divider(c)
-			})
-		}
-	})
-
-	core.WithView(projectsIndex, func(rc *core.RouteContext, _ struct{}) mygoadapter.View {
-		return func(c *ui.Context, r *ui.Route, ctx mygoadapter.ViewContext) {
-			items, _ := projectsLoader.Get(rc.Match)
-			ui.Column(c).Padding(16, 16, 16, 16).Gap(8).Children(func() {
-				if len(items) == 0 {
-					ui.Text(c, "No projects match the active query filter.")
-					return
-				}
-				for _, p := range items {
-					p := p
-					ui.Row(c).Gap(8).Children(func() {
-						ui.Text(c, fmt.Sprintf("#%d %s [%s]", p.ID, p.Name, p.Tag)).Bold()
-						ui.Text(c, p.Summary)
-						_, _ = mygoadapter.NamedLink(c, fmt.Sprintf("Open #%d", p.ID), fmt.Sprintf("/projects/%d", p.ID), core.Search{
-							Pairs: []core.Pair{{Key: "tab", Value: "overview"}},
-						})
-					})
-				}
-			})
-		}
-	})
-
-	core.WithView(project, func(rc *core.RouteContext, data ProjectData) mygoadapter.View {
-		return func(c *ui.Context, r *ui.Route, ctx mygoadapter.ViewContext) {
-			detail, ok := projectLoader.Get(rc.Match)
-			ui.Column(c).Padding(16).Gap(10).Children(func() {
-				if !ok {
-					ui.Text(c, fmt.Sprintf("Project #%d unavailable", data.ID))
-					return
-				}
-				ui.Text(c, fmt.Sprintf("Project #%d: %s", detail.ID, detail.Name)).FontSize(20).Bold()
-				ui.Text(c, fmt.Sprintf("Owner: %s | Active tab: %s", detail.WorkspaceOwner, data.Tab))
-
-				ui.Row(c).Gap(8).Children(func() {
-					path := fmt.Sprintf("/projects/%d", detail.ID)
-					_, _ = mygoadapter.NamedLink(c, "Tab: Overview", path, core.Search{
-						Pairs: []core.Pair{{Key: "tab", Value: "overview"}},
-					})
-					_, _ = mygoadapter.NamedLink(c, "Tab: Tasks", path, core.Search{
-						Pairs: []core.Pair{{Key: "tab", Value: "tasks"}},
-					})
-					_, _ = mygoadapter.NamedLink(c, "Tab: Settings", path, core.Search{
-						Pairs: []core.Pair{{Key: "tab", Value: "settings"}},
-					})
-				})
-
-				ui.Divider(c)
-				switch data.Tab {
-				case "overview":
-					ui.Text(c, detail.Summary)
-				case "tasks":
-					for _, task := range detail.Tasks {
-						ui.Text(c, "- "+task)
-					}
-				case "settings":
-					ui.Text(c, fmt.Sprintf("Settings for %s (tag=%s)", detail.Name, detail.Tag))
-				}
-			})
-		}
-	})
-
-	core.WithView(projectsCatchAll, func(rc *core.RouteContext, data CatchAllData) mygoadapter.View {
-		return func(c *ui.Context, r *ui.Route, ctx mygoadapter.ViewContext) {
-			ui.Column(c).Padding(16).Gap(8).Children(func() {
-				ui.Text(c, "Projects sub-route not found").FontSize(18).Bold()
-				ui.Text(c, "Unmatched tail: "+data.Rest)
-				mygoadapter.Link(c, "Return to Projects", mustLoc("/projects"))
-			})
-		}
-	})
-
-	mygoadapter.Register(views, root)
-	mygoadapter.Register(views, home)
-	mygoadapter.Register(views, workspaceLayout)
-	mygoadapter.Register(views, projects)
-	mygoadapter.Register(views, projectsIndex)
-	mygoadapter.Register(views, project)
-	mygoadapter.Register(views, projectsCatchAll)
-	mygoadapter.Register(views, legacy)
+	// 3. Register Lobe-styled views for every route.
+	registerViews(
+		app, views,
+		root, home, workspaceLayout, projects, projectsIndex, project, projectsCatchAll, legacy,
+		workspaceLoader, projectsLoader, projectLoader,
+	)
 
 	uiRouter := ui.NewRouter(initial)
 	hist := mygoadapter.NewHistory(uiRouter)
@@ -420,39 +232,7 @@ func newDemoApp(initial string) (*demoApp, error) {
 		return nil, err
 	}
 	adapter := mygoadapter.New(cr, hist, views)
-	adapter.Pending = func(c *ui.Context, _ *ui.Route, ctx mygoadapter.ViewContext) {
-		ui.Column(c).Padding(16).Children(func() {
-			ui.Text(c, "Loading "+ctx.Match.RouteID+"...")
-		})
-	}
-	adapter.Error = func(c *ui.Context, _ *ui.Route, ctx mygoadapter.ViewContext) {
-		ui.Column(c).Padding(16).Gap(8).Children(func() {
-			ui.Text(c, "Route error ("+ctx.Match.RouteID+")").FontSize(18).Bold()
-			if ctx.Err != nil {
-				ui.Text(c, ctx.Err.Error())
-			}
-			ui.Row(c).Gap(8).Children(func() {
-				if ui.PrimaryButton(c, "Fix & Retry").Clicked() {
-					app.mu.Lock()
-					app.failProject3 = false
-					app.mu.Unlock()
-					_ = app.core.Retry()
-				}
-				mygoadapter.Link(c, "Return to Projects", mustLoc("/projects"))
-			})
-		})
-	}
-	adapter.NotFound = func(c *ui.Context, _ *ui.Route, ctx mygoadapter.ViewContext) {
-		ui.Column(c).Padding(16).Gap(10).Children(func() {
-			ui.Row(c).Gap(8).Children(func() {
-				ui.BackButton(c, app.history.Router())
-				ui.ForwardButton(c, app.history.Router())
-				ui.Text(c, "404 — Page not found").FontSize(20).Bold()
-			})
-			ui.Text(c, "No route matched: "+ctx.Location.String())
-			mygoadapter.Link(c, "Back to Home", mustLoc("/"))
-		})
-	}
+	configureAdapterBoundaries(app, adapter)
 
 	app.core = cr
 	app.history = hist
@@ -495,6 +275,23 @@ func (a *demoApp) navNamed(id string, params map[string]string, search core.Sear
 	a.setNavErr("")
 }
 
+func (a *demoApp) triggerDeepLink(raw string) {
+	loc, err := mygoadapter.ParseDeepLink(raw)
+	if err != nil {
+		a.setNavErr(err.Error())
+		return
+	}
+	if err := a.history.Push(loc); err != nil {
+		a.setNavErr(err.Error())
+		return
+	}
+	if err := a.core.Adopt(loc); err != nil {
+		a.setNavErr(err.Error())
+		return
+	}
+	a.setNavErr("")
+}
+
 func mustLoc(raw string) core.Location {
 	loc, err := core.ParseLocation(raw)
 	if err != nil {
@@ -512,7 +309,7 @@ func runHeadless() int {
 		return 1
 	}
 	app.history.Router().Transition = ui.TransitionNone
-	tt := ui.NewTester(app.adapter.View, 900, 640)
+	tt := ui.NewTester(app.view, 1200, 780)
 	tt.Frame()
 
 	type check struct {
@@ -525,9 +322,9 @@ func runHeadless() int {
 		checks = append(checks, check{name: name, ok: ok, info: fmt.Sprintf(format, args...)})
 	}
 
-	record("initial-home", tt.HasText("Welcome to MyGo Studio") && tt.HasText("MyGo Studio (destiny)"), "loc=%s", app.core.Location())
+	record("initial-home", tt.HasText("Welcome to MyGo Studio") && tt.HasText("MyGo Studio") && tt.HasText("Router Demos"), "loc=%s", app.core.Location())
 
-	// Increment root & pathless layout state, then verify retention across child routes.
+	// Increment root layout state and navigate via sidebar / NamedLink.
 	_ = tt.Click("Shell notes: 0")
 	tt.Frame()
 	_ = tt.Click("Open Project #2 Tasks")
@@ -540,7 +337,7 @@ func runHeadless() int {
 	tt.Frame()
 	record("tab-search-and-state", app.core.Location().String() == "/projects/2?tab=settings" && tt.HasText("Shell notes: 1") && tt.HasText("Pinned items: 1"), "loc=%s", app.core.Location())
 
-	// Redirect /legacy -> /projects.
+	// Redirect /legacy -> /projects via sidebar.
 	_ = tt.Click("Legacy Redirect")
 	tt.Frame()
 	record("redirect-legacy", app.core.Location().String() == "/projects" && tt.HasText("Projects (3, filter=all)"), "loc=%s", app.core.Location())
@@ -556,9 +353,9 @@ func runHeadless() int {
 	// Pre-flight validation failure leaves committed route untouched.
 	app.navURL("/projects/abc")
 	tt.Frame()
-	record("preflight-invalid-param", app.core.Location().String() == "/projects/3" && tt.HasText("Pre-flight blocked:"), "loc=%s", app.core.Location())
+	record("preflight-invalid-param", app.core.Location().String() == "/projects/3" && tt.HasText("Pre-flight blocked navigation"), "loc=%s", app.core.Location())
 
-	// Top-level not-found (/nowhere).
+	// Top-level not-found (/nowhere) via sidebar.
 	_ = tt.Click("Missing Page")
 	tt.Frame()
 	record("not-found", app.core.State() == core.StateNotFound && tt.HasText("404 — Page not found"), "loc=%s state=%s", app.core.Location(), app.core.State())
@@ -588,10 +385,13 @@ func runInteractive() {
 	mygo.App.OnOpenURL(app.adapter.DeepLinkHandler())
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:   "less-router Example — MyGo Studio",
-			Width:   960,
-			Height:  680,
-			Content: ui.View(app.adapter.View),
+			Title:           "less-router — MyGo Studio",
+			Width:           1200,
+			Height:          780,
+			MinWidth:        880,
+			MinHeight:       560,
+			BackgroundColor: "light-dark(#f8f8f8, #000000)",
+			Content:         ui.View(app.view),
 		})
 		app.mu.Lock()
 		app.win = win
