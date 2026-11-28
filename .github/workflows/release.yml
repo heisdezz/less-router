@@ -1,0 +1,215 @@
+name: build and release
+
+# Conventional Commits drive the version bump:
+#   feat -> minor, fix/perf/revert -> patch,
+#   BREAKING CHANGE or "type(scope)!:" -> major,
+#   docs/chore/style/refactor/test/build/ci -> no release.
+# Every push is tested and built; a tag and GitHub release are created only
+# when at least one commit since the last vX.Y.Z tag requires a bump.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: '1.27.4'
+  # Used only when the repository has no vX.Y.Z tag yet. The first feat in
+  # history therefore produces v0.1.0 and the first fix produces v0.0.1.
+  BASELINE_VERSION: '0.0.0'
+
+jobs:
+  version:
+    name: Determine version from commits
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      tag: ${{ steps.calc.outputs.tag }}
+      bump: ${{ steps.calc.outputs.bump }}
+      release: ${{ steps.calc.outputs.release }}
+      baseline: ${{ steps.calc.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next version
+        id: calc
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          baseline_tag="$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1 || true)"
+          if [[ -z "$baseline_tag" ]]; then
+            base_version="${BASELINE_VERSION#v}"
+            range="HEAD"
+            baseline="none"
+          else
+            base_version="${baseline_tag#v}"
+            range="${baseline_tag}..HEAD"
+            baseline="$baseline_tag"
+          fi
+
+          log="$(git log --format='%H%n%B%n---END---' "$range")"
+
+          bump=""
+          if printf '%s\n' "$log" | grep -Eiq '^[[:alnum:]]+(\([^)]+\))?!:|BREAKING[ -]CHANGE:'; then
+            bump="major"
+          elif printf '%s\n' "$log" | grep -Eiq '^feat(\([^)]+\))?:'; then
+            bump="minor"
+          elif printf '%s\n' "$log" | grep -Eiq '^(fix|perf|revert)(\([^)]+\))?:'; then
+            bump="patch"
+          fi
+
+          IFS='.' read -r major minor patch <<< "$base_version"
+          major="${major:-0}"
+          minor="${minor:-0}"
+          patch="${patch:-0}"
+
+          case "$bump" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="$major.$((minor + 1)).0" ;;
+            patch) version="$major.$minor.$((patch + 1))" ;;
+            *)     version="$base_version" ;;
+          esac
+
+          if [[ -z "$bump" ]]; then
+            release="false"
+          elif git rev-parse -q --verify "refs/tags/v${version}" >/dev/null; then
+            echo "Tag v${version} already exists; skipping release."
+            release="false"
+          else
+            release="true"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "bump=${bump:-none}" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "Baseline: $baseline"
+            echo "Commit types since baseline determine the bump: ${bump:-none}"
+            echo "Next version: $version (release: $release)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Test and vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Unit tests
+        run: go test ./...
+      - name: Race detector
+        run: go test -race ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Headless native-UI checks
+        run: go run ./spike
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux,   goarch: amd64, ext: '' }
+          - { goos: windows, goarch: amd64, ext: '.exe' }
+          - { goos: darwin,  goarch: amd64, ext: '' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build binaries
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          suffix="-${GOOS}-${GOARCH}${{ matrix.ext }}"
+          for app in example spike; do
+            go build -trimpath -ldflags '-s -w' \
+              -o "dist/${app}${suffix}" "./${app}"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: less-router-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish ${{ needs.version.outputs.tag }}
+    needs: [version, test, build]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Include module files
+        run: cp go.mod go.sum artifacts/
+
+      - name: Write release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUMP: ${{ needs.version.outputs.bump }}
+          BASELINE: ${{ needs.version.outputs.baseline }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Automated release ${VERSION} (${BUMP} bump, baseline ${BASELINE})."
+            echo
+            echo "Commits since baseline:"
+            if [[ "$BASELINE" == "none" ]]; then
+              git log --format='- %s' HEAD
+            else
+              git log --format='- %s' "${BASELINE}..HEAD"
+            fi
+          } > release-notes.md
+
+      - name: Tag and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists; nothing to publish."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag "$TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" artifacts/* \
+            --title "$TAG" \
+            --notes-file release-notes.md
